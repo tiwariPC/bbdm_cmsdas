@@ -23,3 +23,20 @@ env/
 *.local
 .local/
 .env.local
+
+# HTCondor logs (condor/submit.sub)
+condor/logs/
+condor/stdlog_*.log
+
+# CMS Combine outputs (Session 4, written next to the datacards)
+higgsCombine*.root
+fitDiagnostics*.root
+ws_*.root
+impacts*.json
+impacts*.pdf
+combine_logger.out
+output/combine_cards/datacard_*_jes.txt
+
+# Solutions: tracked in the hidden .solutions/ folder; students copy it to solutions/ when released
+solutions/
+.solutions/output/

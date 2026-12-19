@@ -388,7 +388,7 @@ def get_short_datasets_meta() -> Dict[str, Dict[str, Any]]:
     """
     Session 3 helper: load short YAML and return per-dataset metadata.
 
-    Returns dict: name -> {files: [path], label: str, xsec: float|None, isData: bool}
+    Returns dict: name -> {files, label, xsec (pb) or None, isData, masspoint_xsec_pb (signal only)}
     """
     cfg = _load_yaml(SHORT_YAML)
     default_labels = {
@@ -413,6 +413,7 @@ def get_short_datasets_meta() -> Dict[str, Dict[str, Any]]:
                 "label": entry.get("label") or default_labels.get(name, name),
                 "xsec": entry.get("xsec"),
                 "isData": bool(entry.get("isData", False)),
+                "masspoint_xsec_pb": entry.get("masspoint_xsec_pb", {}),
             }
     return out
 

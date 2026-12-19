@@ -120,7 +120,7 @@ def _accumulator_to_schema_sample(acc) -> dict:
     return sample
 
 
-def _build_output_bundle(results: dict, year: int, lumi_fb: float) -> dict:
+def _build_output_bundle(results: dict, year: int, lumi_fb: float, scale_factors: bool = False) -> dict:
     """Build structured output bundle with metadata + samples."""
     samples = {}
     for name, acc in results.items():
@@ -132,6 +132,7 @@ def _build_output_bundle(results: dict, year: int, lumi_fb: float) -> dict:
             "lumi_fb": float(lumi_fb),
             "normalized": True,
             "normalization": "xsec*lumi/Ngen (MC), data=1",
+            "scale_factors": "pileup, b-tag, lepton ID/iso (2017 UL POG)" if scale_factors else "none",
             "systematics": {
                 "lumi_rel_unc": 0.025,
                 "default_bkg_norm_rel_unc": 0.10,
@@ -198,6 +199,11 @@ def main():
         type=str,
         default=None,
         help="CMS golden JSON path for data lumi filtering (default: config file or BBDM_GOLDEN_JSON env).",
+    )
+    parser.add_argument(
+        "--apply-sf",
+        action="store_true",
+        help="Apply data/MC scale factors to MC (pileup, b-tag, lepton ID/iso; processor/corrections.py).",
     )
     parser.add_argument(
         "--no-golden-json",
@@ -288,7 +294,7 @@ def main():
                     print(f"  Found {len(masspoints)} signal masspoints (MH3=600):")
                     for key, branch in masspoints:
                         print(f"    - {key} <- {branch}")
-                        proc = bbDMProcessor(signal_mass_branch=branch)
+                        proc = bbDMProcessor(signal_mass_branch=branch, apply_scale_factors=args.apply_sf)
                         out = runner(fileset, treename, proc)
                         # Normalize split signal histograms to lumi using per-masspoint xsec.
                         # N_gen is taken from cutflow["masspoint"] filled before trigger cuts.
@@ -309,7 +315,7 @@ def main():
                         results[key] = out
                 else:
                     print("  No MH3=600 signal masspoint branches found; keeping unsplit signal dataset.")
-                    proc = bbDMProcessor()
+                    proc = bbDMProcessor(apply_scale_factors=args.apply_sf)
                     out = runner(fileset, treename, proc)
                     results[dataset_name] = out
             else:
@@ -317,7 +323,7 @@ def main():
                 # Golden JSON applies only to collision data (YAML isData or MET-/Single* dirname).
                 is_data = is_data_dataset_name(dataset_name, full_dataset_meta)
                 gj = golden_json_resolved if is_data else None
-                proc = bbDMProcessor(is_data=is_data, golden_json_path=gj)
+                proc = bbDMProcessor(is_data=is_data, golden_json_path=gj, apply_scale_factors=args.apply_sf)
                 out = runner(fileset, treename, proc)
                 # Normalize non-data MC datasets to lumi using YAML xsec and preselection event count.
                 xsec_pb = ds_meta.get("xsec")
@@ -360,7 +366,7 @@ def main():
         outfile = os.path.join(SCRIPT_DIR, OUTPUT_DIR, outfile)
     os.makedirs(os.path.dirname(outfile), exist_ok=True)
 
-    to_save = results if args.per_dataset else _build_output_bundle(results, args.year, args.lumi_fb)
+    to_save = results if args.per_dataset else _build_output_bundle(results, args.year, args.lumi_fb, scale_factors=args.apply_sf)
     with open(outfile, "wb") as f:
         pickle.dump(to_save, f)
     print(f"Saved to {outfile}")

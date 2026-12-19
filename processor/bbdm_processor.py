@@ -4,7 +4,8 @@ bbDM Coffea Processor for CMS NanoAOD
 Reads NanoAOD, applies object and event selection for a simplified
 bb + MET dark matter search, and fills histograms.
 
-Signal region: MET > 200 GeV, >= 2 b-jets, 0 isolated leptons.
+Signal region: trigger OR, 2 <= Njets <= 3 with exactly 2 b-jets, 0 veto leptons,
+min dphi(jet, MET) > 0.5, |pTmiss(PF)/pTmiss(calo) - 1| < 0.5, recoil (= MET) > 250 GeV.
 """
 
 import os
@@ -20,6 +21,7 @@ from coffea.nanoevents import NanoEventsFactory, NanoAODSchema
 from hist import Hist, axis
 
 from config.datasets_2017 import get_trigger_list
+from processor.corrections import btag_weight, electron_sf, muon_sf, pileup_weight
 
 NanoAODSchema.warn_missing_crossrefs = False
 
@@ -137,6 +139,28 @@ LEAD_JET_PT_MIN_CR = 100.0
 Z_CR_MLL_LO, Z_CR_MLL_HI = 70.0, 110.0
 LEAD_LEP_PT_CR = 30.0
 TOP_CR_MT_MAX = 160.0
+
+
+def pass_trigger(events, trigger_list=None, keep_all_if_none_fire=False):
+    """
+    Event mask for the OR of the analysis HLT paths (applied to data and MC).
+
+    Paths missing from the file are ignored. If the file has no HLT branches at all,
+    every event passes. With ``keep_all_if_none_fire=True`` (used for signal), every
+    event passes when no listed path fires in the whole file.
+    """
+    if trigger_list is None:
+        trigger_list = get_trigger_list()
+    hlt_fields = set(events.HLT.fields) if hasattr(events, "HLT") else set()
+    if not hlt_fields:
+        return ak.ones_like(events.event, dtype=bool)
+    mask = ak.zeros_like(events.event, dtype=bool)
+    for tname in trigger_list:
+        if tname in hlt_fields:
+            mask = mask | events.HLT[tname]
+    if keep_all_if_none_fire and int(ak.sum(mask)) == 0:
+        return ak.ones_like(events.event, dtype=bool)
+    return mask
 
 
 def met_pf_calo_delta_sr(events):
@@ -369,6 +393,9 @@ class bbDMProcessor(processor.ProcessorABC):
 
     **Golden JSON (certified lumi)** is applied **only** when ``is_data=True`` and a valid
     ``golden_json_path`` is given. MC and signal are never lumi-masked.
+
+    **Scale factors** (``apply_scale_factors=True``, MC only): pileup and b-tagging weights
+    in all regions, electron / muon ID(+iso) SFs in the electron / muon control regions.
     """
 
     def __init__(
@@ -380,6 +407,7 @@ class bbDMProcessor(processor.ProcessorABC):
         signal_mass_branch: str = None,
         is_data: bool = False,
         golden_json_path: Optional[str] = None,
+        apply_scale_factors: bool = False,
     ):
         self.jet_pt_min = jet_pt_min
         self.jet_eta_max = jet_eta_max
@@ -387,6 +415,8 @@ class bbDMProcessor(processor.ProcessorABC):
         self.recoil_min = recoil_min
         self.signal_mass_branch = signal_mass_branch
         self.is_data = bool(is_data)
+        # Data/MC scale factors (processor/corrections.py), MC only
+        self.apply_scale_factors = bool(apply_scale_factors) and not self.is_data
         self._lumi_mask = None
         if golden_json_path and not self.is_data:
             warnings.warn(
@@ -590,20 +620,9 @@ class bbDMProcessor(processor.ProcessorABC):
                 events = events[good_lumi]
 
         # ----- Trigger: OR of analysis HLT paths (applied to data and MC) -----
-        trigger_list = get_trigger_list()
-        hlt_fields = set(events.HLT.fields) if hasattr(events, "HLT") and hasattr(events.HLT, "fields") else set()
-        trigger_mask = ak.zeros_like(events.event, dtype=bool)
-        if hlt_fields:
-            for tname in trigger_list:
-                if tname in hlt_fields:
-                    trigger_mask = trigger_mask | events.HLT[tname]
-            # Some signal files can have sparse/non-matching trigger bits.
-            # For signal-only processing, keep all events in that case.
-            if int(ak.sum(trigger_mask)) == 0 and str(dataset).startswith(("bbDM", "signal_")):
-                trigger_mask = ak.ones_like(events.event, dtype=bool)
-        else:
-            # If no HLT information exists in this schema, do not drop events.
-            trigger_mask = ak.ones_like(events.event, dtype=bool)
+        # Some signal files have sparse/non-matching trigger bits: keep all signal events then.
+        is_signal = str(dataset).startswith(("bbDM", "signal_"))
+        trigger_mask = pass_trigger(events, keep_all_if_none_fire=is_signal)
         out["cutflow"]["trigger"] += int(ak.sum(trigger_mask))
         events = events[trigger_mask]
 
@@ -624,6 +643,8 @@ class bbDMProcessor(processor.ProcessorABC):
         met_phi = events.MET.phi
         recoil_all = get_recoil(events)
         min_dphi = min_dphi_jets_recoil(good_jets, met_phi)
+        if self.apply_scale_factors:
+            weight = weight * pileup_weight(events) * btag_weight(good_jets, self.btag_wp)
         # PF vs Calo MET consistency: after Δphi(jet,MET), before recoil threshold (skipped if CaloMET missing)
         met_pf_calo_ok = met_pf_calo_mask(events)
 
@@ -838,10 +859,18 @@ class bbDMProcessor(processor.ProcessorABC):
             "tmucr": met_pf_calo_delta_cr(events, sum_lep_px_t, sum_lep_py_t),
         }
 
+        # Lepton SFs for the tight leptons selected in the control regions
+        region_lepton_sf = {}
+        if self.apply_scale_factors:
+            sf_ele, sf_mu = electron_sf(tight_ele), muon_sf(tight_mu)
+            region_lepton_sf = {"zecr": sf_ele, "tecr": sf_ele, "zmucr": sf_mu, "tmucr": sf_mu}
+
         for reg, rmask in region_masks.items():
             if int(ak.sum(rmask)) == 0:
                 continue
             wr = ak.fill_none(weight[rmask], 1.0)
+            if reg in region_lepton_sf:
+                wr = wr * region_lepton_sf[reg][rmask]
             gj = good_jets[rmask]
             nj = njets[rmask]
             nb = nbjets[rmask]
